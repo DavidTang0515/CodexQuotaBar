@@ -102,11 +102,12 @@ func assertMenuStatusPresentation() {
     precondition(QuotaDisplay.snapshot(latest: failed, lastValid: nil) == nil)
     let partial = snapshot(ok: true, fiveHour: nil, sevenDay: 79)
     precondition(QuotaDisplay.snapshot(latest: partial, lastValid: valid)?.fiveHourLeft == nil)
-    var retry = RefreshRetryBudget()
-    precondition(retry.consume())
-    for _ in 0..<10 { precondition(!retry.consume()) }
-    retry.beginCycle()
-    precondition(retry.consume())
+    var retry = RefreshSchedule()
+    let now = Date()
+    precondition(retry.begin(now))
+    retry.finish(now, success: false)
+    precondition(!retry.begin(now.addingTimeInterval(29)))
+    precondition(retry.begin(now.addingTimeInterval(30)))
     let timestamp = "2026-09-10T09:55:00.123Z"
     let date = QuotaDisplay.date(timestamp)!
     precondition(QuotaDisplay.updateTime(timestamp, now: date)!.count == 5)
