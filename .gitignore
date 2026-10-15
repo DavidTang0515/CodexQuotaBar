@@ -3,3 +3,7 @@ release/
 .DS_Store
 
 native/build-*/
+
+# Local statistics, rollback archives and diagnostic artifacts are private.
+outputs/
+__pycache__/

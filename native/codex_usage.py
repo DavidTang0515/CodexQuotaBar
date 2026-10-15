@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import datetime as dt
-import glob
 import json
+import hashlib
 import os
 import pathlib
 import sqlite3
 import sys
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 SCHEMA_VERSION = 2
+MAX_LINE_BYTES = 4 * 1024 * 1024
+MAX_TOKEN_VALUE = 2**53 - 1
+SCANNER_VERSION = 1
 TOKEN_KEYS = (
     "input_tokens",
     "cached_input_tokens",
@@ -46,9 +50,17 @@ def token_values(value: object) -> dict[str, int] | None:
     result: dict[str, int] = {}
     for key in TOKEN_KEYS:
         try:
-            result[key] = max(0, int(value.get(key) or 0))
-        except (TypeError, ValueError):
-            result[key] = 0
+            raw = value.get(key)
+            if raw is None:
+                raw = 0
+            if isinstance(raw, bool):
+                return None
+            number = int(raw)
+            if number < 0 or number > MAX_TOKEN_VALUE or (isinstance(raw, float) and raw != number):
+                return None
+            result[key] = number
+        except (TypeError, ValueError, OverflowError):
+            return None
     return result
 
 
@@ -59,20 +71,86 @@ def token_delta(current: dict[str, int], previous: dict[str, int] | None) -> dic
 
 
 def parse_session(
-    path: pathlib.Path, thread_models: dict[str, str] | None = None
+    path: pathlib.Path, thread_models: dict[str, str] | None = None, issues: list[str] | None = None
 ) -> tuple[str, list[dict[str, object]]]:
-    session_id = path.stem
-    current_model = "unknown"
-    fallback_model = "unknown"
-    previous: dict[str, int] | None = None
+    state, events, found_issues = scan_session(path, thread_models)
+    if issues is not None:
+        issues.extend(found_issues)
+    return state["session_id"], events
+
+
+def header_type(prefix: bytes) -> str | None:
+    """Read only complete top-level scalar fields; never inspect nested message text."""
+    decoder = json.JSONDecoder()
+    text = prefix.decode("utf-8", errors="replace").lstrip()
+    if not text.startswith("{"):
+        return None
+    pos = 1
+    try:
+        while pos < len(text):
+            while text[pos].isspace() or text[pos] == ",": pos += 1
+            key, pos = decoder.raw_decode(text, pos)
+            while text[pos].isspace(): pos += 1
+            if text[pos] != ":": return None
+            pos += 1
+            while text[pos].isspace(): pos += 1
+            if text[pos] in "{[": return None
+            value, pos = decoder.raw_decode(text, pos)
+            if key == "type": return value if isinstance(value, str) else None
+    except (ValueError, IndexError):
+        pass
+    return None
+
+
+def scan_session(path: pathlib.Path, thread_models=None, saved=None, *, complete_lines=False):
+    state = dict(saved) if saved else {
+        "session_id": path.stem, "model": "unknown", "previous": None,
+        "offset": 0, "line": 0, "uncertain": False, "issues": [],
+    }
+    session_id = state["session_id"]
+    current_model = state["model"]
+    fallback_model = (thread_models or {}).get(session_id, "unknown")
+    previous = state["previous"]
     events: list[dict[str, object]] = []
     pending_unknown: list[int] = []
-
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line_number, line in enumerate(handle, 1):
+    issues = list(state["issues"])
+    def issue(code: str):
+        if code not in issues and len(issues) < 5:
+            issues.append(code)
+    with path.open("rb") as handle:
+        limit = os.fstat(handle.fileno()).st_size
+        handle.seek(state["offset"])
+        line_number = state["line"]
+        while handle.tell() < limit:
+            start = handle.tell()
+            line = handle.readline(min(MAX_LINE_BYTES + 1, limit - start))
+            if not line:
+                break
+            prefix = line[:65536]
+            oversized = len(line) > MAX_LINE_BYTES
+            if oversized:
+                while line and not line.endswith(b"\n") and handle.tell() < limit:
+                    line = handle.readline(min(MAX_LINE_BYTES + 1, limit - handle.tell()))
+            if complete_lines and not line.endswith(b"\n"):
+                handle.seek(start)
+                break
+            line_number += 1
+            if oversized:
+                if header_type(prefix) != "response_item":
+                    issue("oversized_record")
+                    state["uncertain"] = True
+                continue
+            if not line.strip():
+                continue
             try:
                 row = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, UnicodeDecodeError):
+                issue("invalid_record")
+                state["uncertain"] = True
+                continue
+            if not isinstance(row, dict):
+                issue("invalid_record")
+                state["uncertain"] = True
                 continue
             payload = row.get("payload")
             if not isinstance(payload, dict):
@@ -95,13 +173,22 @@ def parse_session(
                 continue
             current = token_values(info.get("total_token_usage"))
             if current is None:
+                issue("invalid_tokens")
+                state["uncertain"] = True
+                continue
+            timestamp = row.get("timestamp")
+            if not isinstance(timestamp, str) or parse_timestamp(timestamp) is None:
+                issue("invalid_timestamp")
+                previous = current
                 continue
             delta = token_delta(current, previous)
             previous = current
-            if not any(delta.values()):
+            if state["uncertain"]:
+                # Missing usage could belong to a different day/model. Re-anchor,
+                # rather than falsely attributing the whole gap to this timestamp.
+                state["uncertain"] = False
                 continue
-            timestamp = row.get("timestamp")
-            if not isinstance(timestamp, str) or not timestamp:
+            if not any(delta.values()):
                 continue
             events.append(
                 {
@@ -113,14 +200,18 @@ def parse_session(
             )
             if current_model == "unknown":
                 pending_unknown.append(len(events) - 1)
+        state.update(offset=handle.tell(), line=line_number)
     for event_index in pending_unknown:
         events[event_index]["model"] = fallback_model
-    return session_id, events
+    state.update(session_id=session_id, model=current_model, previous=previous, issues=issues)
+    return state, events, issues
 
 
 def open_database(path: pathlib.Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.parent.chmod(0o700)
     connection = sqlite3.connect(path)
+    path.chmod(0o600)
     connection.executescript(
         """
         PRAGMA journal_mode=WAL;
@@ -150,14 +241,18 @@ def open_database(path: pathlib.Path) -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS idx_usage_events_occurred_at
         ON usage_events(occurred_at);
+        CREATE TABLE IF NOT EXISTS usage_cursors (
+          path TEXT PRIMARY KEY, scanner_version INTEGER NOT NULL,
+          identity TEXT NOT NULL, fingerprint TEXT NOT NULL,
+          state TEXT NOT NULL
+        );
         """
     )
     connection.execute("PRAGMA foreign_keys=ON")
     stored = connection.execute("SELECT value FROM usage_meta WHERE key = 'schema_version'").fetchone()
     if stored is None or stored[0] != str(SCHEMA_VERSION):
         with connection:
-            connection.execute("DELETE FROM usage_events")
-            connection.execute("DELETE FROM usage_files")
+            # Additive migration: leave confirmed history available for rollback.
             connection.execute(
                 "INSERT OR REPLACE INTO usage_meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -165,10 +260,38 @@ def open_database(path: pathlib.Path) -> sqlite3.Connection:
     return connection
 
 
-def discover_session_files(root: pathlib.Path) -> list[pathlib.Path]:
-    active = glob.glob(str(root / "sessions" / "**" / "rollout-*.jsonl"), recursive=True)
-    archived = glob.glob(str(root / "archived_sessions" / "*.jsonl"))
-    return sorted({pathlib.Path(path) for path in active + archived})
+def fingerprint(path: pathlib.Path, offset: int) -> str:
+    with path.open("rb") as stream:
+        first = stream.read(min(offset, 4096))
+        stream.seek(max(0, offset - 4096))
+        tail = stream.read(min(offset, 4096))
+    return hashlib.sha256(first + tail).hexdigest()
+
+
+def discover_session_files(root: pathlib.Path) -> tuple[list[pathlib.Path], bool]:
+    files: set[pathlib.Path] = set()
+    complete = True
+    available = False
+    def failed(_error):
+        nonlocal complete
+        complete = False
+    for directory, recursive in ((root / "sessions", True), (root / "archived_sessions", False)):
+        if not directory.exists():
+            if recursive:
+                complete = False
+            continue
+        available = True
+        for current, dirs, names in os.walk(directory, onerror=failed, followlinks=False):
+            if not recursive:
+                dirs[:] = []
+            for name in names:
+                if name.endswith(".jsonl") and (not recursive or name.startswith("rollout-")):
+                    path = pathlib.Path(current) / name
+                    if not path.is_symlink():
+                        files.add(path)
+        if not directory.is_dir():
+            complete = False
+    return sorted(files), complete and available
 
 
 def load_thread_models(root: pathlib.Path) -> dict[str, str]:
@@ -189,37 +312,72 @@ def refresh_index(
     connection: sqlite3.Connection,
     files: list[pathlib.Path],
     thread_models: dict[str, str] | None = None,
+    *, discovery_complete: bool = True, source_root: pathlib.Path | None = None,
 ) -> dict[str, object]:
     known = {
         row[0]: (int(row[1]), int(row[2]))
         for row in connection.execute("SELECT path, size, mtime_ns FROM usage_files")
     }
+    if source_root is not None:
+        for directory in (source_root / "sessions", source_root / "archived_sessions"):
+            if not directory.is_dir() and any(path.startswith(str(directory) + os.sep) for path in known):
+                discovery_complete = False
     discovered = {str(path) for path in files}
     changed = 0
     errors: list[str] = []
-
-    for missing in set(known) - discovered:
-        with connection:
-            connection.execute("DELETE FROM usage_events WHERE file_path = ?", (missing,))
-            connection.execute("DELETE FROM usage_files WHERE path = ?", (missing,))
+    pending = 0
 
     for path in files:
         try:
             stat = path.stat()
         except OSError as exc:
-            errors.append(f"{path.name}: {exc}")
+            errors.append("file_unavailable")
             continue
         key = str(path)
         signature = (stat.st_size, stat.st_mtime_ns)
-        if known.get(key) == signature:
-            continue
+        identity = f"{stat.st_dev}:{stat.st_ino}"
+        cursor = connection.execute(
+            "SELECT scanner_version,identity,fingerprint,state FROM usage_cursors WHERE path=?", (key,)
+        ).fetchone()
+        saved = None
         try:
-            session_id, events = parse_session(path, thread_models)
-        except OSError as exc:
-            errors.append(f"{path.name}: {exc}")
+            if cursor and cursor[0] == SCANNER_VERSION and cursor[1] == identity:
+                candidate = json.loads(cursor[3])
+                append_only = known.get(key) == signature or stat.st_size > known.get(key, (0, 0))[0]
+                if append_only and stat.st_size >= candidate["offset"] and fingerprint(path, candidate["offset"]) == cursor[2]:
+                    saved = candidate
+            if saved and known.get(key) == signature and saved["offset"] == stat.st_size:
+                errors.extend(saved["issues"])
+                continue
+            state, events, issues = scan_session(path, thread_models, saved, complete_lines=True)
+            after = path.stat()
+            if ((after.st_dev, after.st_ino) != (stat.st_dev, stat.st_ino)
+                    or after.st_size < stat.st_size
+                    or (after.st_size == stat.st_size and after.st_mtime_ns != stat.st_mtime_ns)):
+                errors.append("file_changed_during_scan")
+                continue
+            errors.extend(issues)
+            pending += int(state["offset"] < after.st_size)
+            other = connection.execute(
+                "SELECT path FROM usage_files WHERE session_id=? AND path<>? LIMIT 1",
+                (state["session_id"], key),
+            ).fetchone()
+            if other and key not in known:
+                # A copied/moved rollout is not a second independent conversation.
+                # Keep the confirmed canonical index and surface the ambiguity.
+                errors.append("duplicate_session")
+                continue
+            # On replacement, ambiguous data must not be merged with another generation.
+            if cursor and saved is None and issues and key in known:
+                errors.append("replacement_incomplete")
+                continue
+            boundary = fingerprint(path, state["offset"])
+        except (OSError, ValueError, KeyError):
+            errors.append("file_unavailable")
             continue
         with connection:
-            connection.execute("DELETE FROM usage_events WHERE file_path = ?", (key,))
+            if saved is None and not issues:
+                connection.execute("DELETE FROM usage_events WHERE file_path = ?", (key,))
             connection.execute(
                 """
                 INSERT INTO usage_files(path, size, mtime_ns, session_id, indexed_at)
@@ -230,11 +388,15 @@ def refresh_index(
                   session_id=excluded.session_id,
                   indexed_at=excluded.indexed_at
                 """,
-                (key, stat.st_size, stat.st_mtime_ns, session_id, utc_now()),
+                (key, *signature, state["session_id"], utc_now()),
+            )
+            connection.execute(
+                "INSERT OR REPLACE INTO usage_cursors VALUES (?,?,?,?,?)",
+                (key, SCANNER_VERSION, identity, boundary, json.dumps(state, separators=(",", ":"))),
             )
             connection.executemany(
                 """
-                INSERT INTO usage_events(
+                INSERT OR REPLACE INTO usage_events(
                   file_path, event_index, occurred_at, model, input_tokens,
                   cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -256,20 +418,31 @@ def refresh_index(
             )
         changed += 1
 
+    # Source retention and permissions can change independently of usage. Never
+    # delete confirmed historical totals merely because a rollout disappeared.
+    missing_count = len(set(known) - discovered)
+    if missing_count:
+        errors.append("saved_sources_missing")
     indexed = connection.execute("SELECT COUNT(*) FROM usage_files").fetchone()[0]
     return {
+        "status": "complete" if discovery_complete and not errors and not pending else ("partial" if files else "unavailable"),
         "discoveredFiles": len(files),
         "indexedFiles": indexed,
         "changedFiles": changed,
         "errors": errors[:5],
+        "pendingFiles": pending,
+        "missingFiles": missing_count,
+        "scannedAt": utc_now(),
     }
 
 
 def parse_timestamp(value: str) -> dt.datetime | None:
+    if not isinstance(value, str):
+        return None
     try:
         parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
         return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
-    except ValueError:
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -296,7 +469,7 @@ def aggregate(rows: list[sqlite3.Row], start: dt.datetime | None, now: dt.dateti
     }
     for row in rows:
         occurred = parse_timestamp(row[0])
-        if occurred is None or (start is not None and occurred.astimezone(now.tzinfo) < start):
+        if occurred is None or occurred > now or (start is not None and occurred.astimezone(now.tzinfo) < start):
             continue
         if not is_codex_usage_model(str(row[1])):
             continue
@@ -308,19 +481,34 @@ def aggregate(rows: list[sqlite3.Row], start: dt.datetime | None, now: dt.dateti
     return totals
 
 
-def build_summary(connection: sqlite3.Connection) -> dict[str, dict[str, int]]:
-    connection.row_factory = sqlite3.Row
-    rows = list(
-        connection.execute(
-            """
-            SELECT occurred_at, model, input_tokens, cached_input_tokens,
-                   output_tokens, reasoning_output_tokens, total_tokens
-            FROM usage_events ORDER BY occurred_at ASC
-            """
-        )
-    )
-    now = dt.datetime.now().astimezone()
-    return {kind: aggregate(rows, range_start(kind, now), now) for kind in ("today", "7d", "30d", "month", "all")}
+def local_now() -> dt.datetime:
+    # astimezone() alone gives a fixed offset on macOS; retain DST rules for ranges.
+    try:
+        zone = pathlib.Path("/etc/localtime").resolve().as_posix().split("zoneinfo/", 1)[1]
+        return dt.datetime.now(ZoneInfo(zone))
+    except (OSError, IndexError, ZoneInfoNotFoundError):
+        return dt.datetime.now().astimezone()
+
+
+def build_summary(connection: sqlite3.Connection, now: dt.datetime | None = None) -> dict[str, dict[str, int]]:
+    now = now or local_now()
+    kinds = ("today", "7d", "30d", "month", "all")
+    starts = {kind: range_start(kind, now) for kind in kinds}
+    totals = {kind: aggregate([], None, now) for kind in kinds}
+    rows = connection.execute("""
+        SELECT occurred_at, model, input_tokens, cached_input_tokens,
+               output_tokens, reasoning_output_tokens, total_tokens FROM usage_events
+    """)
+    for row in rows:
+        occurred = parse_timestamp(row[0])
+        if occurred is None or occurred > now or not is_codex_usage_model(str(row[1])):
+            continue
+        components = (int(row[2]), min(int(row[2]), int(row[3])), int(row[4]), int(row[5]), int(row[6]))
+        for kind in kinds:
+            if starts[kind] is None or occurred >= starts[kind]:
+                for key, value in zip(totals[kind], components):
+                    totals[kind][key] += value
+    return totals
 
 
 def main() -> int:
@@ -328,7 +516,8 @@ def main() -> int:
     try:
         connection = open_database(support / "usage.sqlite")
         root = codex_home()
-        source_status = refresh_index(connection, discover_session_files(root), load_thread_models(root))
+        files, complete = discover_session_files(root)
+        source_status = refresh_index(connection, files, load_thread_models(root), discovery_complete=complete, source_root=root)
         result = {
             "schemaVersion": SCHEMA_VERSION,
             "ok": True,
@@ -343,7 +532,7 @@ def main() -> int:
             "schemaVersion": SCHEMA_VERSION,
             "ok": False,
             "updatedAt": utc_now(),
-            "error": str(exc),
+            "error": "Local usage scan failed.",
             "sourceStatus": None,
             "ranges": {},
         }

@@ -141,7 +141,7 @@ struct UISnapshotMain {
         }
         for (theme, appearance, background) in [("light", NSAppearance.Name.aqua, NSColor(calibratedWhite: 0.97, alpha: 1)), ("dark", NSAppearance.Name.darkAqua, NSColor(calibratedWhite: 0.17, alpha: 1))] {
             for (index, menu) in menus.enumerated() {
-                let width: CGFloat = index == 1 ? 320 : 300
+                let width: CGFloat = index == 0 ? MenuQuotaRowView.menuWidth : 320
                 let canvas = SnapshotCanvasView(frame: NSRect(x: 0, y: 0, width: width, height: CGFloat(menu.items.filter { !$0.isHidden }.count) * 26 + 16), backgroundColor: background)
                 canvas.appearance = NSAppearance(named: appearance)
                 var y = canvas.bounds.height - 34
@@ -243,9 +243,23 @@ struct UISnapshotMain {
                 try writePNG(image: img, name: "status-\(value.map(String.init) ?? "unknown")-\(appearance.rawValue)", outputDirectory: outputDirectory)
             }
         }
+        for value: Int? in [nil, 0, 19, 20, 60, 61, 100] {
+            for (theme, name) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+                let row = MenuQuotaRowView(period: "5h")
+                row.appearance = NSAppearance(named: name)
+                row.update(remaining: value, reset: "12-31 23:59")
+                row.layoutSubtreeIfNeeded()
+                precondition(row.frame.width == 260)
+                try writePNG(view: row, name: "quota-row-\(value.map(String.init) ?? "unknown")-\(theme)", outputDirectory: outputDirectory,
+                             backgroundColor: theme == "light" ? NSColor(calibratedWhite: 0.97, alpha: 1) : NSColor(calibratedWhite: 0.17, alpha: 1))
+            }
+        }
         let detail = "5h: 59% · reset 09-07 15:30\n7d: 100% · reset 09-12 08:00"
         let hover = HoverInfoView(frame: NSRect(x: 0, y: 0, width: 252, height: 68), text: detail)
         try writePNG(view: hover, name: "detail", outputDirectory: outputDirectory)
+
+        hover.isPinned = true
+        try writePNG(view: hover, name: "detail-pinned", outputDirectory: outputDirectory)
 
         let staleHover = HoverInfoView(frame: NSRect(x: 0, y: 0, width: 252, height: 90), text: detail)
         staleHover.statusText = MenuStatusPresentation.refreshFailure(lastUpdated: "09-10 09:55").statusText

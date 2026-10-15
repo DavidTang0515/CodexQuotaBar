@@ -42,14 +42,15 @@ struct RefreshBehaviorHarness {
             print("10min simulated: old=2 new=\(count) visible=\(visible); not a battery benchmark")
         }
         print("PASS timing policy: 60/15/10, single-flight, backoff, success reset, sleep")
-        guard CommandLine.arguments.contains("--integration") || CommandLine.arguments.contains("--tracking") else { return }
+        guard CommandLine.arguments.contains("--integration") || CommandLine.arguments.contains("--tracking") || CommandLine.arguments.contains("--soak") else { return }
         precondition(ProcessInfo.processInfo.environment["CODEX_QUOTA_BAR_SUPPORT_DIR"] != nil)
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
         let valid = QuotaSnapshot(ok: true, updatedAt: ISO8601DateFormatter().string(from: Date()), source: "fixture", error: nil, plan: nil, currentQuotaLeft: 70, currentQuotaReset: nil, fiveHourLeft: 70, sevenDayLeft: 80, fiveHourReset: nil, sevenDayReset: nil)
         let failed = QuotaSnapshot(ok: false, updatedAt: nil, source: "fixture", error: "fixture", plan: nil, currentQuotaLeft: nil, currentQuotaReset: nil, fiveHourLeft: nil, sevenDayLeft: nil, fiveHourReset: nil, sevenDayReset: nil)
         let app = AppDelegate()
-        if CommandLine.arguments.contains("--tracking") { app.verifyTrackingDelivery(valid: valid) }
+        if CommandLine.arguments.contains("--soak") { app.runResourceScenario(valid: valid, duration: 600, visible: CommandLine.arguments.contains("--visible")) }
+        else if CommandLine.arguments.contains("--tracking") { app.verifyTrackingDelivery(valid: valid) }
         else { app.verifyRefreshIntegration(valid: valid, failed: failed) }
     }
 }

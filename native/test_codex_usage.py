@@ -46,7 +46,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(events[1]["output_tokens"], 15)
         self.assertEqual(events[1]["total_tokens"], 65)
 
-    def test_index_skips_unchanged_file_and_removes_missing_file(self):
+    def test_index_skips_unchanged_file_and_retains_missing_history(self):
         row = {"type": "event_msg", "timestamp": "2026-08-01T00:00:02Z", "payload": {"type": "token_count", "info": {"total_token_usage": {
             "input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 3,
             "reasoning_output_tokens": 1, "total_tokens": 13,
@@ -54,7 +54,7 @@ class ParserTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             path = root / "rollout.jsonl"
-            path.write_text(json.dumps(row), encoding="utf-8")
+            path.write_text(json.dumps(row) + "\n", encoding="utf-8")
             connection = codex_usage.open_database(root / "usage.sqlite")
             first = codex_usage.refresh_index(connection, [path])
             second = codex_usage.refresh_index(connection, [path])
@@ -62,7 +62,8 @@ class ParserTests(unittest.TestCase):
             connection.close()
         self.assertEqual(first["changedFiles"], 1)
         self.assertEqual(second["changedFiles"], 0)
-        self.assertEqual(removed["indexedFiles"], 0)
+        self.assertEqual(removed["indexedFiles"], 1)
+        self.assertEqual(removed["status"], "unavailable")
 
 
 class AggregateTests(unittest.TestCase):

@@ -10,6 +10,7 @@ struct QuotaSnapshot: Decodable {
     let updatedAt: String?
     let source: String?
     let error: String?
+    var errorCode: String? = nil
     let plan: String?
     let currentQuotaLeft: Int?
     let currentQuotaReset: String?
@@ -174,10 +175,13 @@ struct UsageSnapshot: Decodable {
 }
 
 struct UsageSourceStatus: Decodable {
+    var status: String? = nil
     let discoveredFiles: Int
     let indexedFiles: Int
     let changedFiles: Int
     let errors: [String]
+    var scannedAt: String? = nil
+    var pendingFiles: Int? = nil
 }
 
 struct UsageRangeSnapshot: Decodable {
@@ -204,9 +208,11 @@ struct AppPreferences: Codable {
     func save() {
         do {
             let directory = Self.supportDirectory()
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
             let data = try JSONEncoder().encode(self)
             try data.write(to: Self.fileURL(), options: [.atomic])
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.fileURL().path)
         } catch {
             // Preferences are only UI convenience. Ignore write failures so quota display still works.
         }
@@ -239,6 +245,7 @@ struct QuotaHistoryEntry {
 struct TrendMetric {
     let currentRate: Double?
     let previousRate: Double?
+    var status: String = "valid"
 }
 
 final class QuotaHistoryStore {
@@ -290,15 +297,13 @@ final class QuotaHistoryStore {
             guard let date = formatter.date(from: entry.capturedAt) else { return nil }
             return HistorySample(date: date, entry: entry)
         }
-        let fiveHour = TrendMetric(
-            currentRate: rate(samples: samples, now: now, window: 60 * 60, offset: 0, kind: .fiveHour),
-            previousRate: rate(samples: samples, now: now, window: 60 * 60, offset: 60 * 60, kind: .fiveHour)
-        )
-        let sevenDay = TrendMetric(
-            currentRate: rate(samples: samples, now: now, window: 24 * 60 * 60, offset: 0, kind: .sevenDay),
-            previousRate: rate(samples: samples, now: now, window: 24 * 60 * 60, offset: 24 * 60 * 60, kind: .sevenDay)
-        )
-        return (fiveHour, sevenDay, projectedText(entries: entries, currentRate: fiveHour.currentRate))
+        let five = rate(samples: samples, now: now, window: 3600, offset: 0, kind: .fiveHour)
+        let seven = rate(samples: samples, now: now, window: 86400, offset: 0, kind: .sevenDay)
+        let fiveHour = TrendMetric(currentRate: five.value,
+            previousRate: rate(samples: samples, now: now, window: 3600, offset: 3600, kind: .fiveHour).value, status: five.status)
+        let sevenDay = TrendMetric(currentRate: seven.value,
+            previousRate: rate(samples: samples, now: now, window: 86400, offset: 86400, kind: .sevenDay).value, status: seven.status)
+        return (fiveHour, sevenDay, projectedText(entries: entries, metric: fiveHour, now: now))
     }
 
     static func moveLocalDataToTrash() throws {
@@ -359,11 +364,12 @@ final class QuotaHistoryStore {
     }
 
     private func openDatabase() throws -> OpaquePointer {
-        try FileManager.default.createDirectory(at: AppPreferences.supportDirectory(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: AppPreferences.supportDirectory(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var db: OpaquePointer?
         guard sqlite3_open(fileURL.path, &db) == SQLITE_OK, let db else {
             throw NSError(domain: "CodexQuotaBar", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not open history database."])
         }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         try exec(
             db: db,
             sql: """
@@ -468,48 +474,67 @@ final class QuotaHistoryStore {
         return NSError(domain: "CodexQuotaBar", code: 3, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    private func rate(samples: [HistorySample], now: Date, window: TimeInterval, offset: TimeInterval, kind: TrendKind) -> Double? {
+    private func rate(samples: [HistorySample], now: Date, window: TimeInterval, offset: TimeInterval, kind: TrendKind) -> (value: Double?, status: String) {
         let end = now.addingTimeInterval(-offset)
         let start = end.addingTimeInterval(-window)
         let windowSamples = samples.filter { $0.date >= start && $0.date <= end }
 
-        guard windowSamples.count >= 2, let first = windowSamples.first?.date, let last = windowSamples.last?.date else {
-            return nil
+        guard windowSamples.count >= 2, let last = windowSamples.last?.date else {
+            return (nil, "insufficient")
         }
-
+        guard end.timeIntervalSince(last) <= 180 else { return (nil, "stale") }
         var consumed = 0
+        var observed: TimeInterval = 0
+        var anchor = QuotaDisplay.date(reset(windowSamples[0].entry, kind: kind))
+        var hasGap = false
         for index in 1..<windowSamples.count {
             let previous = windowSamples[index - 1].entry
             let current = windowSamples[index].entry
-            guard reset(previous, kind: kind) == reset(current, kind: kind),
-                  let previousLeft = left(previous, kind: kind),
-                  let currentLeft = left(current, kind: kind),
-                  currentLeft < previousLeft else {
+            let elapsed = windowSamples[index].date.timeIntervalSince(windowSamples[index - 1].date)
+            guard let currentReset = QuotaDisplay.date(reset(current, kind: kind)), let cycle = anchor,
+                  abs(currentReset.timeIntervalSince(cycle)) <= 5 else {
+                anchor = QuotaDisplay.date(reset(current, kind: kind))
+                // Assess the latest cycle; do not combine many drifting anchors
+                // into an apparently well-covered current-cycle estimate.
+                observed = 0
+                consumed = 0
+                hasGap = false
                 continue
             }
+            guard elapsed > 0 && elapsed <= 300 else { hasGap = true; continue }
+            guard let previousReset = QuotaDisplay.date(reset(previous, kind: kind)),
+                  abs(previousReset.timeIntervalSince(cycle)) <= 5,
+                  let previousLeft = left(previous, kind: kind),
+                  let currentLeft = left(current, kind: kind),
+                  (0...100).contains(previousLeft), (0...100).contains(currentLeft),
+                  currentLeft <= previousLeft else {
+                continue
+            }
+            observed += elapsed
             consumed += previousLeft - currentLeft
         }
-
-        guard consumed > 0 else {
-            return nil
-        }
-
-        let elapsed = max(last.timeIntervalSince(first), 60)
+        let minimum: TimeInterval = kind == .fiveHour ? 600 : 7200
+        guard observed >= minimum else { return (nil, "insufficient") }
         let scale = kind == .fiveHour ? 3600.0 : 24 * 3600.0
-        return Double(consumed) / elapsed * scale
+        return (Double(consumed) / observed * scale, hasGap ? "limited" : (consumed == 0 ? "quiet" : "valid"))
     }
 
-    private func projectedText(entries: [QuotaHistoryEntry], currentRate: Double?) -> String {
+    private func projectedText(entries: [QuotaHistoryEntry], metric: TrendMetric, now: Date) -> String {
+        if metric.status == "stale" { return "Projected 5h: " + ui("Waiting for update", "等待更新") }
         guard let latest = entries.last, let left = latest.fiveHourLeft else {
             return "Projected 5h: " + ui("Insufficient data", "数据不足")
         }
+        guard let captured = QuotaDisplay.date(latest.capturedAt),
+              (0...180).contains(now.timeIntervalSince(captured)) else {
+            return "Projected 5h: " + ui("Waiting for update", "等待更新")
+        }
         if left == 0 { return "Projected 5h: " + ui("Exhausted", "额度已用尽") }
-        guard let rate = currentRate, rate > 0 else {
+        guard metric.status == "valid", let rate = metric.currentRate, rate > 0 else {
             return "Projected 5h: " + ui("Insufficient data", "数据不足")
         }
         let hours = Double(left) / rate
-        if let reset = QuotaDisplay.date(latest.fiveHourReset), reset > Date(),
-           Date().addingTimeInterval(hours * 3600) >= reset {
+        if let reset = QuotaDisplay.date(latest.fiveHourReset), reset > now,
+           now.addingTimeInterval(hours * 3600) >= reset {
             return "Projected 5h: " + ui("Until reset", "预计够用至重置")
         }
         if hours < 1 {
@@ -534,7 +559,7 @@ final class QuotaHistoryStore {
 }
 
 final class MenuQuotaRowView: NSView {
-    static let menuWidth: CGFloat = 300
+    static let menuWidth: CGFloat = 260
     static let menuHeight: CGFloat = 24
     private static let contentInset: CGFloat = 14
     private static let periodColumnWidth: CGFloat = 28
@@ -542,7 +567,6 @@ final class MenuQuotaRowView: NSView {
     private static let periodValueGap: CGFloat = 7
     private static let valueResetGap: CGFloat = 8
 
-    private let indicator = NSView()
     private let period: String
     private let periodLabel: NSTextField
     private let valueLabel = NSTextField(labelWithString: "--%")
@@ -568,11 +592,6 @@ final class MenuQuotaRowView: NSView {
         resetLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         resetLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        indicator.wantsLayer = true
-        indicator.layer?.cornerRadius = 2
-        indicator.translatesAutoresizingMaskIntoConstraints = false
-        indicator.setAccessibilityElement(false)
-        addSubview(indicator)
         for field in [periodLabel, valueLabel, resetLabel] {
             field.isBordered = false
             field.drawsBackground = false
@@ -583,11 +602,7 @@ final class MenuQuotaRowView: NSView {
         }
 
         NSLayoutConstraint.activate([
-            indicator.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.contentInset),
-            indicator.centerYAnchor.constraint(equalTo: centerYAnchor),
-            indicator.widthAnchor.constraint(equalToConstant: 4),
-            indicator.heightAnchor.constraint(equalToConstant: 4),
-            periodLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.contentInset + 12),
+            periodLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.contentInset),
             periodLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             periodLabel.widthAnchor.constraint(equalToConstant: Self.periodColumnWidth),
             valueLabel.leadingAnchor.constraint(equalTo: periodLabel.trailingAnchor, constant: Self.periodValueGap),
@@ -620,7 +635,6 @@ final class MenuQuotaRowView: NSView {
         guard let remaining else {
             valueLabel.stringValue = "--%"
             valueLabel.textColor = .secondaryLabelColor
-            indicator.layer?.backgroundColor = NSColor.secondaryLabelColor.cgColor
             resetLabel.stringValue = QuotaDisplay.resetLabel(resetText)
             resetLabel.textColor = .secondaryLabelColor
             setAccessibilityValue("\(period) quota unknown, reset \(resetText)")
@@ -629,22 +643,25 @@ final class MenuQuotaRowView: NSView {
 
         let clamped = max(0, min(100, remaining))
         valueLabel.stringValue = "\(clamped)%"
-        valueLabel.textColor = .labelColor
-        indicator.layer?.backgroundColor = MenuQuotaRowView.color(for: clamped).cgColor
+        valueLabel.textColor = MenuQuotaRowView.color(for: clamped)
         resetLabel.stringValue = QuotaDisplay.resetLabel(resetText)
         resetLabel.textColor = .secondaryLabelColor
         setAccessibilityValue("\(period) quota \(clamped) percent, reset \(resetText)")
     }
 
     private static func color(for percent: Int) -> NSColor {
-        if percent > 60 {
-            return NSColor(calibratedRed: 0.14, green: 0.51, blue: 0.29, alpha: 1.0)
+        NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            if percent > 60 {
+                return dark ? NSColor(calibratedRed: 0.38, green: 0.84, blue: 0.52, alpha: 1) : NSColor(calibratedRed: 0.12, green: 0.46, blue: 0.25, alpha: 1)
+            }
+            if percent >= 20 {
+                return dark ? NSColor(calibratedRed: 1, green: 0.73, blue: 0.34, alpha: 1) : NSColor(calibratedRed: 0.64, green: 0.36, blue: 0, alpha: 1)
+            }
+            return dark ? NSColor(calibratedRed: 1, green: 0.44, blue: 0.46, alpha: 1) : NSColor(calibratedRed: 0.76, green: 0.16, blue: 0.20, alpha: 1)
         }
-        if percent >= 20 {
-            return NSColor(calibratedRed: 0.72, green: 0.42, blue: 0, alpha: 1.0)
-        }
-        return NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.40, alpha: 1.0)
     }
+
 }
 
 final class MenuPeriodControlView: NSView {
@@ -951,6 +968,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var lastUsageSuccess: Date?
     private let historyQueue = DispatchQueue(label: "CodexQuotaBar.history", qos: .utility)
     private var historyGeneration = 0
+    private var lastTrendAt: Date?
+    private var trendInFlight = false
+    private var trendPending = false
+    private var clockObservation: NSObjectProtocol?
+    private var screenObservation: NSObjectProtocol?
     private let networkMonitor = NWPathMonitor()
     private var networkWasAvailable: Bool?
     private var lastRecoveryAttempt: Date?
@@ -960,11 +982,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var usageReaderForTesting: (() -> UsageSnapshot?)?
     var historyDelayForTesting: TimeInterval = 0
     private var lastApplyDurationForTesting: TimeInterval = 0
+    private var quotaCountForTesting = 0
+    private var usageCountForTesting = 0
+    private var trendCountForTesting = 0
 #endif
     private var isClearingData = false
     private var isRefreshing = false
     private var isUsageRefreshing = false
     private var usageRefreshFailed = false
+    private var usageSourceState: String?
     private var latestSnapshot: QuotaSnapshot?
     private var latestUsage: UsageSnapshot?
     private var lastValidSnapshot: QuotaSnapshot?
@@ -997,9 +1023,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        HelperRunner.shared.cancelAll()
         networkMonitor.cancel()
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         appearanceObservation?.invalidate()
+        if let clockObservation { NotificationCenter.default.removeObserver(clockObservation) }
+        if let screenObservation { NotificationCenter.default.removeObserver(screenObservation) }
         if let localClickMonitor {
             NSEvent.removeMonitor(localClickMonitor)
         }
@@ -1084,6 +1113,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         openAtLoginItem.target = self
         updateOpenAtLoginMenuItem()
         settingsMenu.addItem(openAtLoginItem)
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "--"
+        let about = NSMenuItem(title: "CodexQuotaBar \(version) (\(build))", action: nil, keyEquivalent: "")
+        about.isEnabled = false
+        settingsMenu.addItem(about)
         settingsMenu.addItem(NSMenuItem.separator())
         clearLocalDataItem.target = self
         settingsMenu.addItem(clearLocalDataItem)
@@ -1094,6 +1128,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func applyStatusPresentation() {
         refreshItem.title = statusPresentation.refreshTitle
+        if statusPresentation.statusKind == .normal && statusPresentation.refreshEnabled, let last = schedule.lastSuccess {
+            let age = max(0, Int(Date().timeIntervalSince(last)))
+            let freshness = age < 60 ? ui("just now", "刚刚查询") : ui("\(age / 60)m ago", "\(age / 60)分钟前查询")
+            refreshItem.title += " · " + freshness
+        }
         refreshItem.isEnabled = statusPresentation.refreshEnabled
         stateItem.isHidden = statusPresentation.statusText == nil
         if let statusText = statusPresentation.statusText {
@@ -1106,11 +1145,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if menu === self.menu { menuVisible = true; demandRefresh() }
         if menu === usageMenu {
             usageVisible = true
+            requestTrends()
             if lastUsageSuccess.map({ Date().timeIntervalSince($0) > 60 }) ?? true {
                 if lastUsageAttempt.map({ Date().timeIntervalSince($0) >= 60 }) ?? true { refreshUsage() }
             }
         }
         updateVisibility()
+        applyStatusPresentation()
+        updateOpenAtLoginMenuItem()
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -1145,6 +1187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func refreshTick() {
         guard !schedule.paused && !isClearingData else { return }
         startRefresh()
+        if usageVisible { requestTrends() }
         let interval: TimeInterval = usageVisible ? 60 : 300
         if lastUsageAttempt.map({ Date().timeIntervalSince($0) >= interval }) ?? true { refreshUsage() }
         rescheduleRefresh()
@@ -1177,6 +1220,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func installRefreshObservers() {
+        clockObservation = NotificationCenter.default.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.schedule.lastAttempt = nil
+            self.schedule.lastSuccess = nil
+            if self.schedule.retryAt != nil { self.schedule.retryAt = Date().addingTimeInterval(30) }
+            self.lastUsageAttempt = nil
+            self.lastTrendAt = nil
+            self.rescheduleRefresh()
+        }
+        screenObservation = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, let panel = self.floatingPanel else { return }
+            self.floatingView?.closeDetail()
+            panel.setFrameOrigin(self.floatingBallOrigin(size: panel.frame.size))
+        }
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
                      NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification] {
@@ -1205,6 +1262,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func startRefresh(demand: Bool = false, force: Bool = false) {
         guard !isClearingData, schedule.begin(Date(), demand: demand, force: force) else { return }
         isRefreshing = true
+#if UI_TESTING
+        quotaCountForTesting += 1
+#endif
         rescheduleRefresh()
         statusPresentation = .refreshing(keeping: statusPresentation)
         applyStatusPresentation()
@@ -1225,6 +1285,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard !isUsageRefreshing && !isClearingData else { return }
         lastUsageAttempt = Date()
         isUsageRefreshing = true
+#if UI_TESTING
+        usageCountForTesting += 1
+#endif
         rescheduleRefresh()
         updateUsageItems()
         updateDetailText()
@@ -1234,9 +1297,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 guard let self else { return }
                 self.isUsageRefreshing = false
                 self.rescheduleRefresh()
-                self.usageRefreshFailed = usage?.ok != true
-                if usage?.ok == true { self.lastUsageSuccess = Date() }
-                if usage?.ok == true || self.latestUsage == nil { self.latestUsage = usage }
+                self.usageSourceState = usage?.sourceStatus?.status
+                self.usageRefreshFailed = usage?.ok != true || self.usageSourceState == "unavailable"
+                if usage?.ok == true && self.usageSourceState == "complete" { self.lastUsageSuccess = Date() }
+                if (usage?.ok == true && self.usageSourceState != "unavailable") || self.latestUsage == nil { self.latestUsage = usage }
                 self.updateUsageItems()
                 self.updateDetailText()
             }
@@ -1259,45 +1323,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return source.deletingLastPathComponent().appendingPathComponent("codex_usage.py")
     }
 
+    private func runHelper(_ helper: URL?, timeout: TimeInterval) -> Result<Data, HelperFailure> {
+        guard let helper else { return .failure(.launch) }
+        var environment = [
+            "HOME": NSHomeDirectory(), "CODEX_HOME": NSHomeDirectory() + "/.codex",
+            "LOGNAME": NSUserName(), "USER": NSUserName(), "SHELL": "/bin/zsh",
+            "PATH": "/Applications/ChatGPT.app/Contents/Resources:/Applications/Codex.app/Contents/Resources:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "TMPDIR": NSTemporaryDirectory()
+        ]
+        if let support = ProcessInfo.processInfo.environment["CODEX_QUOTA_BAR_SUPPORT_DIR"] {
+            environment["CODEX_QUOTA_BAR_SUPPORT_DIR"] = support
+        }
+        return HelperRunner.shared.run(executable: "/usr/bin/python3", arguments: [helper.path], environment: environment, timeout: timeout)
+    }
+
     private func readUsage() -> UsageSnapshot? {
 #if UI_TESTING
         if let usageReaderForTesting { return usageReaderForTesting() }
 #endif
-        guard let helper = usageHelperURL() else { return nil }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [helper.path]
-        process.environment = [
-            "HOME": NSHomeDirectory(),
-            "CODEX_HOME": NSHomeDirectory() + "/.codex",
-            "LOGNAME": NSUserName(),
-            "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-            "SHELL": "/bin/zsh",
-            "TMPDIR": NSTemporaryDirectory(),
-            "USER": NSUserName()
-        ]
-        if let support = ProcessInfo.processInfo.environment["CODEX_QUOTA_BAR_SUPPORT_DIR"] {
-            process.environment?["CODEX_QUOTA_BAR_SUPPORT_DIR"] = support
-        }
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = Pipe()
-        let completed = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in completed.signal() }
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-        if completed.wait(timeout: .now() + 30) == .timedOut {
-            process.terminate()
-            if completed.wait(timeout: .now() + 1) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-                _ = completed.wait(timeout: .now() + 1)
-            }
-            return nil
-        }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
+        guard case let .success(data) = runHelper(usageHelperURL(), timeout: 30) else { return nil }
         return try? JSONDecoder().decode(UsageSnapshot.self, from: data)
     }
 
@@ -1305,91 +1349,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 #if UI_TESTING
         if let quotaReaderForTesting { return quotaReaderForTesting() }
 #endif
-        guard let helper = helperURL() else {
-            return QuotaSnapshot(
-                ok: false,
-                updatedAt: isoNow(),
-                source: "unavailable",
-                error: "Helper not found.",
-                plan: nil,
-                currentQuotaLeft: nil,
-                currentQuotaReset: nil,
-                fiveHourLeft: nil,
-                sevenDayLeft: nil,
-                fiveHourReset: nil,
-                sevenDayReset: nil
-            )
+        switch runHelper(helperURL(), timeout: 15) {
+        case .success(let data):
+            return (try? JSONDecoder().decode(QuotaSnapshot.self, from: data)) ?? unavailableSnapshot(error: "Invalid quota response.")
+        case .failure(let reason):
+            return unavailableSnapshot(error: reason == .timeout ? "Quota query timed out." : "Quota query unavailable.")
         }
+    }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [helper.path]
-        process.environment = [
-            "HOME": NSHomeDirectory(),
-            "CODEX_HOME": NSHomeDirectory() + "/.codex",
-            "LOGNAME": NSUserName(),
-            "PATH": "/Applications/ChatGPT.app/Contents/Resources:/Applications/Codex.app/Contents/Resources:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-            "SHELL": "/bin/zsh",
-            "TMPDIR": NSTemporaryDirectory(),
-            "USER": NSUserName()
-        ]
-
-        if let support = ProcessInfo.processInfo.environment["CODEX_QUOTA_BAR_SUPPORT_DIR"] {
-            process.environment?["CODEX_QUOTA_BAR_SUPPORT_DIR"] = support
+    private func quotaFailure(_ snapshot: QuotaSnapshot?) -> MenuStatusPresentation {
+        let base = MenuStatusPresentation.refreshFailure(lastUpdated: lastValidUpdateText(), hasData: lastValidSnapshot != nil)
+        let reason: String
+        switch snapshot?.errorCode {
+        case "authentication": reason = ui("Sign in to Codex", "需要登录 Codex")
+        case "timeout": reason = ui("Query timed out", "查询超时")
+        case "invalid_response": reason = ui("Quota unavailable", "额度暂不可用")
+        default: return base
         }
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = Pipe()
-        let completed = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in
-            completed.signal()
-        }
-
-        do {
-            try process.run()
-        } catch {
-            return QuotaSnapshot(
-                ok: false,
-                updatedAt: isoNow(),
-                source: "unavailable",
-                error: "Could not start helper: \(error.localizedDescription)",
-                plan: nil,
-                currentQuotaLeft: nil,
-                currentQuotaReset: nil,
-                fiveHourLeft: nil,
-                sevenDayLeft: nil,
-                fiveHourReset: nil,
-                sevenDayReset: nil
-            )
-        }
-
-        if completed.wait(timeout: .now() + 15) == .timedOut {
-            process.terminate()
-            if completed.wait(timeout: .now() + 1) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-                _ = completed.wait(timeout: .now() + 1)
-            }
-            return unavailableSnapshot(error: "Refresh timed out.")
-        }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-
-        do {
-            return try JSONDecoder().decode(QuotaSnapshot.self, from: data)
-        } catch {
-            return QuotaSnapshot(
-                ok: false,
-                updatedAt: isoNow(),
-                source: "unavailable",
-                error: "Could not parse helper output.",
-                plan: nil,
-                currentQuotaLeft: nil,
-                currentQuotaReset: nil,
-                fiveHourLeft: nil,
-                sevenDayLeft: nil,
-                fiveHourReset: nil,
-                sevenDayReset: nil
-            )
-        }
+        return MenuStatusPresentation(refreshTitle: base.refreshTitle, refreshEnabled: base.refreshEnabled,
+                                      statusText: reason + (lastValidSnapshot == nil ? "" : ui(" · saved data", " · 上次记录")), statusKind: base.statusKind)
     }
 
     private func apply(snapshot: QuotaSnapshot?) {
@@ -1400,7 +1378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         latestSnapshot = snapshot
 
         guard let snapshot else {
-            statusPresentation = .refreshFailure(lastUpdated: lastValidUpdateText(), hasData: lastValidSnapshot != nil)
+            statusPresentation = quotaFailure(snapshot)
             applyStatusPresentation()
             applyDisplayedSnapshot(lastValidSnapshot)
             updateDetailText()
@@ -1414,7 +1392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             applyDisplayedSnapshot(snapshot)
             updateTrendItems(recording: snapshot)
         } else {
-            statusPresentation = .refreshFailure(lastUpdated: lastValidUpdateText(), hasData: lastValidSnapshot != nil)
+            statusPresentation = quotaFailure(snapshot)
             applyStatusPresentation()
             applyDisplayedSnapshot(lastValidSnapshot)
         }
@@ -1429,30 +1407,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func updateTrendItems(recording snapshot: QuotaSnapshot? = nil) {
-        historyGeneration += 1
+        if let snapshot {
+            historyQueue.async { [weak self] in self?.historyStore.record(snapshot: snapshot) }
+            if usageVisible { requestTrends() }
+        } else { requestTrends(force: true) }
+    }
+
+    private func requestTrends(force: Bool = false) {
+        guard !isClearingData else { return }
+        guard force || lastTrendAt.map({ Date().timeIntervalSince($0) >= 60 }) ?? true else { return }
+        guard !trendInFlight else { trendPending = true; return }
+        trendInFlight = true
+#if UI_TESTING
+        trendCountForTesting += 1
+#endif
         let generation = historyGeneration
         historyQueue.async { [weak self] in
             guard let self else { return }
 #if UI_TESTING
             if self.historyDelayForTesting > 0 { Thread.sleep(forTimeInterval: self.historyDelayForTesting) }
 #endif
-            if let snapshot { self.historyStore.record(snapshot: snapshot) }
             let trends = self.historyStore.trends()
             deliverOnMain { [weak self] in
-                guard let self, self.historyGeneration == generation else { return }
+                guard let self else { return }
+                self.trendInFlight = false
+                guard self.historyGeneration == generation && !self.isClearingData else { self.trendPending = false; return }
+                self.lastTrendAt = Date()
                 self.applyTrends(trends)
+                // Coalesce all arrivals; the next visible tick/open rechecks staleness.
+                self.trendPending = false
             }
         }
     }
 
     private func applyTrends(_ trends: (fiveHour: TrendMetric, sevenDay: TrendMetric, projection: String)) {
-        fiveHourTrendView.update(label: ui("5h consumption", "5h 消耗"), value: menuRateText(trends.fiveHour.currentRate, unit: "h"),
+        fiveHourTrendView.update(label: ui("5h consumption", "5h 消耗"), value: trendValue(trends.fiveHour, unit: "h"),
                                  help: menuTrendText(period: "5h", metric: trends.fiveHour, unit: "h"))
-        sevenDayTrendView.update(label: ui("7d consumption", "7d 消耗"), value: menuRateText(trends.sevenDay.currentRate, unit: "day"),
+        sevenDayTrendView.update(label: ui("7d consumption", "7d 消耗"), value: trendValue(trends.sevenDay, unit: "day"),
                                 help: menuTrendText(period: "7d", metric: trends.sevenDay, unit: "day"))
         projectedView.update(label: ui("5h estimate", "5h 预计可用"), value: trends.projection.replacingOccurrences(of: "Projected 5h: ", with: ""),
                              help: ui("Estimated from recent quota consumption; not Token usage.", "根据近期额度消耗速率估计，并非 Token 用量。"))
         usageMenu.update()
+    }
+
+    private func trendValue(_ metric: TrendMetric, unit: String) -> String {
+        switch metric.status {
+        case "stale": return ui("Waiting for update", "等待更新")
+        case "insufficient": return ui("Insufficient data", "数据不足")
+        case "quiet": return ui("No recent decline", "近期未观察到下降")
+        case "limited": return menuRateText(metric.currentRate, unit: unit) + ui(" · partial", " · 样本有限")
+        default: return menuRateText(metric.currentRate, unit: unit)
+        }
     }
 
     private var selectedUsageRange: String {
@@ -1466,7 +1471,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         for item in periodMenu.items {
             item.state = (item.representedObject as? String) == selectedUsageRange ? .on : .off
         }
-        let summary = latestUsage?.ok == true ? latestUsage?.ranges[selectedUsageRange] : nil
+        let candidate = latestUsage?.ok == true && latestUsage?.sourceStatus?.status != "unavailable" ? latestUsage?.ranges[selectedUsageRange] : nil
+        // An incomplete scan with no observed usage is unknown, not confirmed zero.
+        let summary = latestUsage?.sourceStatus?.status == "partial" && candidate?.totalTokens == 0 ? nil : candidate
         let total = summary.map { formatTokens($0.totalTokens) } ?? "--"
         let scanning = isUsageRefreshing ? ui("Updating local statistics…", "正在更新本地统计…") : nil
         tokenTotalView.update(label: ui("Local Token", "本地 Token"), value: total, emphasized: true,
@@ -1482,6 +1489,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let previous = QuotaDisplay.updateTime(latestUsage?.updatedAt) ?? "--"
             tokenTotalView.update(label: ui("Local Token · saved", "本地 Token · 上次数据"), value: total, emphasized: true,
                                   help: ui("Update failed. Last update: \(previous)", "更新失败，上次更新：\(previous)"))
+        }
+        if usageSourceState == "partial" && !usageRefreshFailed && !isUsageRefreshing {
+            let previous = QuotaDisplay.updateTime(latestUsage?.sourceStatus?.scannedAt ?? latestUsage?.updatedAt) ?? "--"
+            tokenTotalView.update(label: ui("Local Token · partial", "本地 Token · 部分记录"), value: total, emphasized: true,
+                                  help: ui("Partial local records. Scan: \(previous). Some usage may be missing.", "本地记录不完整；扫描时间：\(previous)。数值可能漏计，不能视为账号全部用量。"))
         }
         if isUsageRefreshing {
             tokenTotalView.update(label: ui("Local Token · updating", "本地 Token · 更新中"), value: total, emphasized: true, help: scanning)
@@ -1763,21 +1775,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func floatingBallOrigin(size: NSSize) -> NSPoint {
-        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
-        let defaultOrigin = NSPoint(x: screenFrame.maxX - size.width - 28, y: screenFrame.maxY - size.height - 80)
-
-        guard let savedX = preferences.floatingBallX, let savedY = preferences.floatingBallY else {
-            return defaultOrigin
+        let fallback = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+        guard let x = preferences.floatingBallX, let y = preferences.floatingBallY else {
+            return NSPoint(x: fallback.maxX - size.width - 28, y: fallback.maxY - size.height - 80)
         }
-
-        let minX = screenFrame.minX + 8
-        let maxX = screenFrame.maxX - size.width - 8
-        let minY = screenFrame.minY + 8
-        let maxY = screenFrame.maxY - size.height - 8
-        return NSPoint(
-            x: min(max(CGFloat(savedX), minX), maxX),
-            y: min(max(CGFloat(savedY), minY), maxY)
-        )
+        let saved = NSRect(x: x, y: y, width: size.width, height: size.height)
+        let frame = NSScreen.screens.map(\.visibleFrame).first(where: { $0.intersects(saved) }) ?? fallback
+        return NSPoint(x: min(max(x, frame.minX + 8), frame.maxX - size.width - 8),
+                       y: min(max(y, frame.minY + 8), frame.maxY - size.height - 8))
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -1805,9 +1810,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func updateOpenAtLoginMenuItem() {
-        let enabled = SMAppService.mainApp.status == .enabled
-        openAtLoginItem.state = enabled ? .on : .off
-        openAtLoginItem.title = ui("Open at Login", "登录时启动")
+        let status = SMAppService.mainApp.status
+        openAtLoginItem.state = status == .enabled ? .on : .off
+        openAtLoginItem.title = status == .requiresApproval ? ui("Login · approval needed", "登录启动 · 需要系统批准") : ui("Open at Login", "登录时启动")
     }
 
     @objc private func clearLocalData() {
@@ -1838,16 +1843,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let result = Result { try QuotaHistoryStore.moveLocalDataToTrash() }
             deliverOnMain { [weak self] in
                 guard let self else { return }
+                self.isClearingData = false
                 if case .success = result {
                     self.preferences = AppPreferences()
                     self.latestUsage = nil
                     self.lastUsageAttempt = nil
                     self.lastUsageSuccess = nil
+                    self.lastTrendAt = nil
+                    self.latestSnapshot = nil
+                    self.lastValidSnapshot = nil
+                    self.schedule.lastSuccess = nil
+                    self.usageSourceState = nil
+                    self.applyDisplayedSnapshot(nil)
                     self.updateTrendItems()
                     self.updateUsageItems()
                     self.statusPresentation = .live
                 } else { self.statusPresentation = .operationFailure }
-                self.isClearingData = false
+                self.updateDetailText()
                 self.applyStatusPresentation()
                 self.rescheduleRefresh()
             }
@@ -2215,6 +2227,11 @@ final class HoverInfoView: NSView {
         NSColor.white.withAlphaComponent(isPinned ? 0.30 : 0.14).setStroke()
         bubble.lineWidth = 1
         bubble.stroke()
+        if isPinned {
+            let mark = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: ui("Pinned", "已固定"))?.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.white.withAlphaComponent(0.75)]))
+            mark?.draw(in: NSRect(x: bounds.width - 12, y: bounds.height - 11, width: 7, height: 7))
+        }
+
 
         for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).prefix(2).enumerated() {
             let row = Self.parse(String(line))
@@ -2311,6 +2328,32 @@ final class HoverInfoView: NSView {
 
 #if UI_TESTING
 extension AppDelegate {
+    func runResourceScenario(valid: QuotaSnapshot, duration: TimeInterval, visible: Bool) {
+        precondition(ProcessInfo.processInfo.environment["CODEX_QUOTA_BAR_SUPPORT_DIR"] != nil)
+        configureMenu()
+        // Exercise production AppDelegate timers and SQLite history, with no real API or user data.
+        NSStatusBar.system.removeStatusItem(statusItem)
+        quotaReaderForTesting = { valid }
+        usageReaderForTesting = { UsageSnapshot(ok: true, updatedAt: valid.updatedAt, error: nil, sourceStatus: nil, ranges: [:]) }
+        schedule.visible = visible
+        usageVisible = visible
+        refreshNow()
+        let began = ProcessInfo.processInfo.systemUptime
+        while ProcessInfo.processInfo.systemUptime - began < duration {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        timer?.invalidate()
+        historyQueue.sync {}
+        precondition(quotaCountForTesting >= (visible ? 39 : 9))
+        precondition(quotaCountForTesting <= (visible ? 41 : 11))
+        precondition(usageCountForTesting <= (visible ? 11 : 3))
+        precondition(trendCountForTesting <= (visible ? 11 : 0))
+        var resources = rusage()
+        getrusage(RUSAGE_SELF, &resources)
+        let cpu = Double(resources.ru_utime.tv_sec + resources.ru_stime.tv_sec) + Double(resources.ru_utime.tv_usec + resources.ru_stime.tv_usec) / 1_000_000
+        print("PASS 600s production scheduler with fake readers: visible=\(visible) quota=\(quotaCountForTesting) token=\(usageCountForTesting) trends=\(trendCountForTesting) cpu_seconds=\(cpu) peak_rss_bytes=\(resources.ru_maxrss)")
+    }
+
     func verifyRefreshIntegration(valid: QuotaSnapshot, failed: QuotaSnapshot) {
         precondition(ProcessInfo.processInfo.environment["CODEX_QUOTA_BAR_SUPPORT_DIR"] != nil)
         configureMenu()
@@ -2318,6 +2361,7 @@ extension AppDelegate {
         quotaReaderForTesting = { reads += 1; Thread.sleep(forTimeInterval: 0.08); return valid }
         usageReaderForTesting = { nil }
         historyDelayForTesting = 0.5
+        requestTrends(force: true)
         lastUsageAttempt = Date()
         let initialUsageAttempt = lastUsageAttempt
         let began = Date()
@@ -2438,6 +2482,7 @@ extension AppDelegate {
             } else if ticks > 100 { self.menu.cancelTracking() }
         }
         RunLoop.main.add(probe, forMode: .common)
+        print("Native main menu width: \(menu.size.width)")
         menu.popUp(positioning: nil, at: NSPoint(x: 20, y: 20), in: window.contentView)
         probe.invalidate()
         window.orderOut(nil)
@@ -2445,6 +2490,32 @@ extension AppDelegate {
         timer?.invalidate()
         historyQueue.sync {}
         print("PASS real NSMenu tracking: asynchronous result + common-mode timer")
+    }
+
+    func verifyUsageReliability() {
+        configureMenu()
+        preferences.usageRange = "today"
+        func present(_ count: Int64, status: String, failed: Bool = false) -> [String] {
+            let range = UsageRangeSnapshot(inputTokens: count, cachedInputTokens: 0, outputTokens: 0,
+                reasoningTokens: 0, totalTokens: count)
+            latestUsage = UsageSnapshot(ok: true, updatedAt: ISO8601DateFormatter().string(from: Date()),
+                error: nil, sourceStatus: UsageSourceStatus(status: status, discoveredFiles: 1,
+                    indexedFiles: 1, changedFiles: 1, errors: []), ranges: ["today": range])
+            usageSourceState = status
+            usageRefreshFailed = failed
+            updateUsageItems()
+            return tokenTotalView.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+        }
+        precondition(present(0, status: "partial").contains("--"))
+        precondition(present(0, status: "complete").contains("0"))
+        precondition(present(20, status: "partial").contains("20"))
+        let failed = present(20, status: "partial", failed: true)
+        precondition(failed.contains(where: { $0.contains("saved") || $0.contains("上次数据") }))
+        isUsageRefreshing = true
+        updateUsageItems()
+        let updating = tokenTotalView.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+        precondition(updating.contains("20"))
+        print("PASS usage UI: incomplete zero is unknown, complete zero, partial data, failure precedence, loading keeps values")
     }
 
     func verifyMenuBehavior(valid: QuotaSnapshot, failed: QuotaSnapshot) -> [NSMenu] {

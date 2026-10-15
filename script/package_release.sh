@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="CodexQuotaBar"
-VERSION="0.4.2"
+VERSION="$(/usr/bin/python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$ROOT_DIR/native/version.json")"
 BUILD_ROOT="${CQB_BUILD_ROOT:-$ROOT_DIR/native/build-release-$VERSION}"
 APP_BUNDLE="$BUILD_ROOT/$APP_NAME.app"
 RELEASE_DIR="${CQB_RELEASE_DIR:-$ROOT_DIR/release/v$VERSION}"

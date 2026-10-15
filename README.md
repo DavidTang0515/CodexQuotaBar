@@ -57,7 +57,8 @@ Floating ball:
   - Green: greater than 60%
   - Orange: 20% to 60%
   - Red: less than 20%
-- Refresh automatically every 5 minutes.
+- Refresh quota every 60 seconds in the background and every 15 seconds while the menu or floating details are visible. Manual refresh bypasses the normal wait and merges with any in-flight request. Failures back off automatically.
+- Use a 260px main menu with quota-colored percentage text; period and reset labels remain neutral.
 - Show a small floating ball by default.
 - Remember floating ball visibility and position.
 - Record local quota history for trend estimates.
@@ -137,6 +138,47 @@ native/build/CodexQuotaBar.app
 ```
 
 This local build is not installed into `/Applications` and does not add a LaunchAgent, daemon, or auto-updater.
+
+`native/version.json` is the shared version/build source for the bundle, helper and release package. `run.sh` rebuilds before opening; an already running instance is activated, so quit it first to try a different candidate.
+
+## Development Checks
+
+### 0.4.4 修复说明
+
+- 修复超大消息记录阻断后续 Token 更新，新增完整行增量读取与重复扫描去重。
+- 不完整统计不会把未知用量显示为零；历史日志缺失时仍会明确提示“部分记录”。
+- 额度趋势容忍重置时间秒级抖动，数据过期、观测不足或断档时限制预测。
+- Token 后台每5分钟、用量菜单可见时每60秒更新；额度与 Token 分开调度。
+
+实现与验证说明见 [统计可靠性修复](docs/statistics-reliability.md)。当前源码版本为0.4.4/build10；源码推送与GitHub Release安装包发布是独立步骤。
+
+Run Python regression tests and the synthetic usage benchmark:
+
+```bash
+python3 script/test.py
+python3 script/benchmark_usage.py
+```
+
+Test fixtures are retained in the temporary directory for inspection. Native harnesses must include `HelperRunner.swift` when compiled:
+
+```bash
+mkdir -p native/build-checks/module-cache
+swiftc native/HelperRunner.swift native/helper_runner_harness.swift \
+  -parse-as-library -module-cache-path native/build-checks/module-cache \
+  -o native/build-checks/helper-harness -framework Foundation
+native/build-checks/helper-harness
+swiftc native/HelperRunner.swift native/CodexQuotaBar.swift native/refresh_behavior_harness.swift \
+  -D UI_TESTING -parse-as-library -target arm64-apple-macosx13.0 \
+  -module-cache-path native/build-checks/module-cache \
+  -o native/build-checks/refresh-harness \
+  -framework AppKit -framework Foundation -framework ServiceManagement -framework Network -lsqlite3
+CODEX_QUOTA_BAR_SUPPORT_DIR="$(mktemp -d /private/tmp/cqb-integration.XXXXXX)" native/build-checks/refresh-harness --integration
+CODEX_QUOTA_BAR_SUPPORT_DIR="$(mktemp -d /private/tmp/cqb-tracking.XXXXXX)" native/build-checks/refresh-harness --tracking
+```
+
+AppKit checks require a graphical login session and an explicit `PASS` result. For isolated 600-second scheduler measurements, run the refresh harness with `--soak` or `--soak --visible` and a distinct `CODEX_QUOTA_BAR_SUPPORT_DIR`. These use fake readers and do not measure end-to-end helper energy consumption.
+
+## Packaging
 
 Package a release build:
 

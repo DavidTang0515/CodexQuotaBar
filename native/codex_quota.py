@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-import select
+import selectors
+import math
+import threading
 import shutil
 import signal
 import subprocess
@@ -13,11 +15,16 @@ import time
 
 
 TIMEOUT_SECONDS = 10
-CLIENT_INFO = {"name": "codex-quota-bar", "title": "CodexQuotaBar", "version": "0.4.0"}
+VERSION = json.loads(pathlib.Path(__file__).with_name("version.json").read_text())["version"]
+CLIENT_INFO = {"name": "codex-quota-bar", "title": "CodexQuotaBar", "version": VERSION}
+MAX_LINE_BYTES = 256 * 1024
+MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 
 
 class QuotaError(Exception):
-    pass
+    def __init__(self, message: str, code: str = "unavailable"):
+        super().__init__(message)
+        self.code = code
 
 
 def find_codex() -> str | None:
@@ -27,11 +34,9 @@ def find_codex() -> str | None:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
 
-    found = shutil.which("codex")
-    if found:
-        return found
-
     for candidate in (
+        pathlib.Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+        pathlib.Path.home() / "Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
         pathlib.Path("/Applications/ChatGPT.app/Contents/Resources/codex"),
         pathlib.Path.home() / "Applications/ChatGPT.app/Contents/Resources/codex",
         pathlib.Path("/Applications/Codex.app/Contents/Resources/codex"),
@@ -40,7 +45,7 @@ def find_codex() -> str | None:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
 
-    return None
+    return shutil.which("codex")
 
 
 def codex_env() -> dict[str, str]:
@@ -61,29 +66,22 @@ def codex_env() -> dict[str, str]:
 
 
 def stop_process(proc: subprocess.Popen) -> None:
-    running = proc.poll() is None
+    # The group belongs to this helper; terminate descendants even if the leader exited.
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
+        proc.wait()
         return
-    except OSError:
-        if running:
-            proc.terminate()
-
-    if running:
-        try:
-            proc.wait(timeout=2)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-
+    try:
+        proc.wait(timeout=0.3)
+    except subprocess.TimeoutExpired:
+        pass
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
-        return
-    except OSError:
-        if running:
-            proc.kill()
+        pass
+    proc.wait(timeout=0.5)
+
 
 
 def pick(data: dict, *keys: str):
@@ -95,6 +93,8 @@ def pick(data: dict, *keys: str):
 
 
 def select_codex_bucket(result: dict) -> dict:
+    if not isinstance(result, dict):
+        return {}
     by_id = result.get("rateLimitsByLimitId")
     if isinstance(by_id, dict):
         for key, bucket in by_id.items():
@@ -124,6 +124,8 @@ def normalize_window(window: dict | None) -> dict | None:
     try:
         used_float = float(used)
     except (TypeError, ValueError):
+        return None
+    if not math.isfinite(used_float) or isinstance(used, bool):
         return None
     left = max(0, min(100, round(100 - used_float)))
     return {
@@ -173,14 +175,19 @@ def read_quota() -> dict:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
+            bufsize=0,
             env=codex_env(),
             start_new_session=True,
         )
     except OSError as exc:
-        raise QuotaError(f"Could not start Codex CLI: {exc}") from exc
+        raise QuotaError("Could not start Codex CLI.") from exc
 
+    previous_handler = None
+    if threading.current_thread() is threading.main_thread():
+        previous_handler = signal.getsignal(signal.SIGTERM)
+        def cancel(_signum, _frame):
+            raise QuotaError("Quota query cancelled.", "cancelled")
+        signal.signal(signal.SIGTERM, cancel)
     try:
         if proc.stdin is None or proc.stdout is None:
             raise QuotaError("Codex app-server pipes unavailable.")
@@ -199,45 +206,57 @@ def read_quota() -> dict:
         ]
 
         for message in messages:
-            proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+            proc.stdin.write((json.dumps(message, separators=(",", ":")) + "\n").encode())
             proc.stdin.flush()
 
         deadline = time.monotonic() + TIMEOUT_SECONDS
-        tail: list[str] = []
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise QuotaError("Codex app-server exited: " + "".join(tail[-3:]).strip())
-
-            ready, _, _ = select.select([proc.stdout], [], [], 0.1)
-            if not ready:
-                continue
-
-            line = proc.stdout.readline()
-            if not line:
-                continue
-            tail.append(line)
-
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-
-            if message.get("id") != 2:
-                continue
-            if "error" in message:
-                raise QuotaError(str(message["error"]))
-
-            bucket = select_codex_bucket(message.get("result") or {})
-            if not bucket:
-                raise QuotaError("Codex app-server returned no quota data.")
-            snapshot = normalize(bucket)
-            if not snapshot["ok"]:
-                raise QuotaError("Codex app-server returned unreadable quota data.")
-            return snapshot
-
-        raise QuotaError("Codex quota request timed out.")
+        pending = bytearray()
+        total = 0
+        os.set_blocking(proc.stdout.fileno(), False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while time.monotonic() < deadline:
+                if not selector.select(max(0, deadline - time.monotonic())):
+                    break
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise QuotaError("Quota service closed the connection.")
+                total += len(chunk)
+                if total > MAX_OUTPUT_BYTES:
+                    raise QuotaError("Quota response exceeded the size limit.", "invalid_response")
+                pending.extend(chunk)
+                while b"\n" in pending:
+                    raw, _, rest = pending.partition(b"\n")
+                    pending = bytearray(rest)
+                    if len(raw) > MAX_LINE_BYTES:
+                        raise QuotaError("Quota response line too large.", "invalid_response")
+                    try:
+                        message = json.loads(raw)
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if not isinstance(message, dict) or message.get("id") != 2:
+                        continue
+                    if "error" in message:
+                        # Classify locally; never return raw RPC errors or log tails.
+                        reason = str(message["error"]).lower()
+                        code = "authentication" if any(word in reason for word in ("auth", "login", "unauthorized", "401")) else "unavailable"
+                        raise QuotaError("Quota query requires authentication." if code == "authentication" else "Quota service unavailable.", code)
+                    snapshot = normalize(select_codex_bucket(message.get("result")))
+                    if not snapshot["ok"]:
+                        raise QuotaError("Quota response contains no valid windows.", "invalid_response")
+                    return snapshot
+                if len(pending) > MAX_LINE_BYTES:
+                    raise QuotaError("Quota response line too large.", "invalid_response")
+        raise QuotaError("Codex quota request timed out.", "timeout")
     finally:
-        stop_process(proc)
+        try:
+            stop_process(proc)
+        finally:
+            if previous_handler is not None:
+                signal.signal(signal.SIGTERM, previous_handler)
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe:
+                    pipe.close()
 
 
 def main() -> int:
@@ -248,7 +267,8 @@ def main() -> int:
             "ok": False,
             "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "source": "unavailable",
-            "error": str(exc),
+            "error": str(exc) if isinstance(exc, QuotaError) else "Quota query failed.",
+            "errorCode": getattr(exc, "code", "unavailable"),
             "currentQuotaLeft": None,
             "currentQuotaReset": None,
             "fiveHourLeft": None,

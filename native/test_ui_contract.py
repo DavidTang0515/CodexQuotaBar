@@ -65,7 +65,7 @@ class StaticUIContractTests(unittest.TestCase):
         self.assertIn("usageMenu.minimumWidth = MenuDetailRowView.menuWidth", SOURCE)
         self.assertIn("settingsMenu.minimumWidth = 220", SOURCE)
         self.assertIn("private static let contentInset: CGFloat = 14", SOURCE)
-        self.assertIn("periodLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.contentInset + 12)", SOURCE)
+        self.assertIn("periodLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.contentInset)", SOURCE)
         self.assertIn("resetLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.contentInset)", SOURCE)
         self.assertIn("NSFont.systemFont(ofSize: 13, weight: .medium)", SOURCE)
         self.assertIn("private static let valueColumnWidth: CGFloat = 44", SOURCE)

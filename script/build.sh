@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="CodexQuotaBar"
-APP_VERSION="0.4.2"
-APP_BUILD="8"
+APP_VERSION="$(/usr/bin/python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$ROOT_DIR/native/version.json")"
+APP_BUILD="$(/usr/bin/python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["build"])' "$ROOT_DIR/native/version.json")"
 BUILD_ROOT="${CQB_BUILD_ROOT:-$ROOT_DIR/native/build}"
 APP_BUNDLE="$BUILD_ROOT/$APP_NAME.app"
 APP_CONTENTS="$APP_BUNDLE/Contents"
@@ -17,7 +17,8 @@ MODULE_CACHE_DIR="$BUILD_ROOT/module-cache"
 mkdir -p "$APP_MACOS" "$APP_RESOURCES"
 mkdir -p "$MODULE_CACHE_DIR"
 
-swiftc "$ROOT_DIR/native/CodexQuotaBar.swift" \
+swiftc "$ROOT_DIR/native/HelperRunner.swift" \
+  "$ROOT_DIR/native/CodexQuotaBar.swift" \
   "$ROOT_DIR/native/main.swift" \
   -target arm64-apple-macosx13.0 \
   -module-cache-path "$MODULE_CACHE_DIR" \
@@ -27,6 +28,7 @@ swiftc "$ROOT_DIR/native/CodexQuotaBar.swift" \
   -framework ServiceManagement \
   -lsqlite3
 
+cp "$ROOT_DIR/native/version.json" "$APP_RESOURCES/version.json"
 cp "$ROOT_DIR/native/codex_quota.py" "$APP_RESOURCES/codex_quota.py"
 cp "$ROOT_DIR/native/codex_usage.py" "$APP_RESOURCES/codex_usage.py"
 chmod +x "$APP_BINARY" "$APP_RESOURCES/codex_quota.py" "$APP_RESOURCES/codex_usage.py"

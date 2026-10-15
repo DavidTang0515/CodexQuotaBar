@@ -22,7 +22,7 @@ class FindCodexTests(unittest.TestCase):
     def test_uses_codex_from_path(self):
         with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": ""}), mock.patch(
             "codex_quota.shutil.which", return_value="/usr/local/bin/codex"
-        ):
+        ), mock.patch("codex_quota.pathlib.Path.is_file", return_value=False):
             self.assertEqual(codex_quota.find_codex(), "/usr/local/bin/codex")
 
     def test_finds_chatgpt_bundled_cli(self):
@@ -38,10 +38,19 @@ class FindCodexTests(unittest.TestCase):
         ):
             self.assertEqual(codex_quota.find_codex(), expected)
 
+    def test_finds_nested_cli_without_shell_path(self):
+        expected = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+        with mock.patch.dict(os.environ, {"CODEX_CLI_PATH": "", "PATH": "/usr/bin:/bin"}), mock.patch(
+            "codex_quota.shutil.which", return_value=None
+        ), mock.patch("codex_quota.pathlib.Path.is_file", lambda path: str(path) == expected), mock.patch(
+            "codex_quota.os.access", return_value=True
+        ):
+            self.assertEqual(codex_quota.find_codex(), expected)
+
 
 class NormalizeTests(unittest.TestCase):
     def test_client_version_matches_candidate(self):
-        self.assertEqual(codex_quota.CLIENT_INFO["version"], "0.4.0")
+        self.assertEqual(codex_quota.CLIENT_INFO["version"], codex_quota.VERSION)
 
     def test_normalizes_current_rate_limit_shape(self):
         snapshot = codex_quota.normalize(

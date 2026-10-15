@@ -117,7 +117,22 @@ if CommandLine.arguments.count == 2,
     exit(runLoginItemCommand(command))
 }
 
+// CLI maintenance commands above must work even while the GUI is running.
 let app = NSApplication.shared
+if let identifier = Bundle.main.bundleIdentifier,
+   let existing = NSRunningApplication.runningApplications(withBundleIdentifier: identifier).first(where: { $0.processIdentifier != getpid() }) {
+    existing.activate(options: [.activateIgnoringOtherApps])
+    exit(0)
+}
+let instance = AppInstanceLock()
+do {
+    let folder = AppPreferences.supportDirectory()
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    guard instance.acquire(path: folder.appendingPathComponent("instance.lock").path) else { exit(0) }
+} catch {
+    writeError("Could not acquire application instance lock.")
+    exit(1)
+}
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()
