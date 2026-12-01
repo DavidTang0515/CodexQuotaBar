@@ -1193,21 +1193,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         rescheduleRefresh()
     }
 
-    private func demandRefresh() { startRefresh(demand: true) }
+    // A real menu/detail interaction proves that a latched sleep flag is stale.
+    private func resumeAfterUserActivity() {
+        let wasPaused = schedule.paused
+        systemSleeping = false
+        screenSleeping = false
+        schedule.paused = false
+        if wasPaused {
+            if lastUsageAttempt.map({ Date().timeIntervalSince($0) >= 60 }) ?? true { refreshUsage() }
+            rescheduleRefresh()
+        }
+    }
+
+    private func demandRefresh() {
+        resumeAfterUserActivity()
+        startRefresh(demand: true)
+    }
 
     private func recoveryRefresh() {
         let now = Date()
-        guard !schedule.paused, lastRecoveryAttempt.map({ now.timeIntervalSince($0) > 10 }) ?? true,
-              schedule.lastSuccess.map({ now.timeIntervalSince($0) > 10 }) ?? true else { return }
+        guard !schedule.paused, lastRecoveryAttempt.map({ now.timeIntervalSince($0) > 10 }) ?? true else { return }
         lastRecoveryAttempt = now
-        startRefresh(force: true)
+        if schedule.lastSuccess.map({ now.timeIntervalSince($0) > 10 }) ?? true { startRefresh(force: true) }
+        if lastUsageAttempt.map({ now.timeIntervalSince($0) >= 60 }) ?? true { refreshUsage() }
     }
 
     private func handleSleep(_ name: Notification.Name) {
         if name == NSWorkspace.willSleepNotification { systemSleeping = true }
         if name == NSWorkspace.didWakeNotification { systemSleeping = false }
         if name == NSWorkspace.screensDidSleepNotification { screenSleeping = true }
-        if name == NSWorkspace.screensDidWakeNotification { screenSleeping = false }
+        if name == NSWorkspace.screensDidWakeNotification || name == NSWorkspace.sessionDidBecomeActiveNotification {
+            // Screen wake/session activation may arrive without a system-wake event.
+            screenSleeping = false
+            systemSleeping = false
+        }
         schedule.paused = systemSleeping || screenSleeping
         if !schedule.paused { recoveryRefresh() }
         rescheduleRefresh()
@@ -1236,7 +1255,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
-                     NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification] {
+                     NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
             workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
                 deliverOnMain { [weak self] in
                     guard let self else { return }
@@ -1255,6 +1275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func refreshNow() {
+        resumeAfterUserActivity()
         startRefresh(force: true)
         refreshUsage()
     }
@@ -2458,6 +2479,50 @@ extension AppDelegate {
         timer?.invalidate()
         historyQueue.sync {}
         print("PASS AppDelegate demand/single-flight/unchanged success/stale/backoff/slow-history/Token isolation")
+    }
+
+    func verifyWakeRecovery(valid: QuotaSnapshot) {
+        configureMenu()
+        var quotaReads = 0, usageReads = 0
+        quotaReaderForTesting = { quotaReads += 1; return valid }
+        usageReaderForTesting = { usageReads += 1; return nil }
+        func drain() {
+            let deadline = Date().addingTimeInterval(3)
+            while (isRefreshing || isUsageRefreshing) && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(!isRefreshing && !isUsageRefreshing)
+        }
+        systemSleeping = true; screenSleeping = true; schedule.paused = true
+        lastUsageAttempt = Date().addingTimeInterval(-600)
+        menuWillOpen(menu)
+        drain()
+        precondition(!schedule.paused && timer != nil && quotaReads == 1 && usageReads == 1,
+                     "Opening the menu must repair stale sleep state and refresh both sources")
+        menuDidClose(menu)
+        handleSleep(NSWorkspace.willSleepNotification)
+        handleSleep(NSWorkspace.screensDidSleepNotification)
+        lastRecoveryAttempt = nil
+        lastUsageAttempt = Date().addingTimeInterval(-600)
+        handleSleep(NSWorkspace.screensDidWakeNotification)
+        drain()
+        precondition(!schedule.paused && timer != nil && usageReads == 2 && quotaReads == 1,
+                     "Screen wake without system wake must resume Token even with fresh quota")
+        handleSleep(NSWorkspace.willSleepNotification)
+        handleSleep(NSWorkspace.screensDidSleepNotification)
+        refreshNow()
+        drain()
+        precondition(!schedule.paused && timer != nil && usageReads == 3 && quotaReads == 2,
+                     "Manual refresh must not leave the following automatic cycle paused")
+        handleSleep(NSWorkspace.willSleepNotification)
+        lastRecoveryAttempt = nil
+        lastUsageAttempt = Date().addingTimeInterval(-600)
+        handleSleep(NSWorkspace.sessionDidBecomeActiveNotification)
+        drain()
+        precondition(!schedule.paused && timer != nil && usageReads == 4)
+        timer?.invalidate()
+        historyQueue.sync {}
+        print("PASS wake recovery: stale pause/menu, missing system wake, fresh quota/old Token, manual refresh, session activation")
     }
 
     func verifyTrackingDelivery(valid: QuotaSnapshot) {

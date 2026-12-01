@@ -143,14 +143,18 @@ This local build is not installed into `/Applications` and does not add a Launch
 
 ## Development Checks
 
-### 0.4.4 修复说明
+### 0.4.5 修复说明
+
+- 修复日志文件被等内容替换后无法继续采集：验证原有Token前缀后恢复游标。
+- 修复残留睡眠状态影响后续刷新：用户操作、屏幕唤醒和会话激活均可恢复调度。
+- 额度与Token独立恢复，避免额度新鲜时Token仍长时间不更新。
 
 - 修复超大消息记录阻断后续 Token 更新，新增完整行增量读取与重复扫描去重。
 - 不完整统计不会把未知用量显示为零；历史日志缺失时仍会明确提示“部分记录”。
 - 额度趋势容忍重置时间秒级抖动，数据过期、观测不足或断档时限制预测。
 - Token 后台每5分钟、用量菜单可见时每60秒更新；额度与 Token 分开调度。
 
-实现与验证说明见 [统计可靠性修复](docs/statistics-reliability.md)。当前源码版本为0.4.4/build10；源码推送与GitHub Release安装包发布是独立步骤。
+实现与验证说明见 [统计可靠性修复](docs/statistics-reliability.md)。当前源码版本为0.4.5/build11；安装包见 [Releases](https://github.com/DavidTang0515/CodexQuotaBar/releases)。
 
 Run Python regression tests and the synthetic usage benchmark:
 

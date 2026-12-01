@@ -102,7 +102,7 @@ def header_type(prefix: bytes) -> str | None:
     return None
 
 
-def scan_session(path: pathlib.Path, thread_models=None, saved=None, *, complete_lines=False):
+def scan_session(path: pathlib.Path, thread_models=None, saved=None, *, complete_lines=False, end_offset=None):
     state = dict(saved) if saved else {
         "session_id": path.stem, "model": "unknown", "previous": None,
         "offset": 0, "line": 0, "uncertain": False, "issues": [],
@@ -119,6 +119,8 @@ def scan_session(path: pathlib.Path, thread_models=None, saved=None, *, complete
             issues.append(code)
     with path.open("rb") as handle:
         limit = os.fstat(handle.fileno()).st_size
+        if end_offset is not None:
+            limit = min(limit, end_offset)
         handle.seek(state["offset"])
         line_number = state["line"]
         while handle.tell() < limit:
@@ -268,6 +270,30 @@ def fingerprint(path: pathlib.Path, offset: int) -> str:
     return hashlib.sha256(first + tail).hexdigest()
 
 
+def verified_replaced_prefix(connection, path, candidate, thread_models):
+    """An inode change alone does not mean that already-indexed usage changed.
+
+    Boundary fingerprints are only a fast precheck. Replay the complete committed
+    prefix and compare its usage ledger and parser state before trusting a cursor.
+    Historical bad records may remain partial; they must not freeze a valid suffix.
+    """
+    replay, events, _ = scan_session(path, thread_models, complete_lines=True,
+                                   end_offset=candidate["offset"])
+    fields = ("offset", "line", "session_id", "model", "previous", "uncertain")
+    if any(replay.get(key) != candidate.get(key) for key in fields):
+        return False
+    actual = [
+        (e["eventIndex"], e["timestamp"], e["model"], *(e[k] for k in TOKEN_KEYS))
+        for e in events
+    ]
+    stored = connection.execute("""
+        SELECT event_index, occurred_at, model, input_tokens, cached_input_tokens,
+               output_tokens, reasoning_output_tokens, total_tokens
+        FROM usage_events WHERE file_path=? AND event_index<=? ORDER BY event_index
+    """, (str(path), candidate["line"])).fetchall()
+    return actual == stored
+
+
 def discover_session_files(root: pathlib.Path) -> tuple[list[pathlib.Path], bool]:
     files: set[pathlib.Path] = set()
     complete = True
@@ -326,6 +352,7 @@ def refresh_index(
     changed = 0
     errors: list[str] = []
     pending = 0
+    recovered = 0
 
     for path in files:
         try:
@@ -341,12 +368,13 @@ def refresh_index(
         ).fetchone()
         saved = None
         try:
-            if cursor and cursor[0] == SCANNER_VERSION and cursor[1] == identity:
+            if cursor and cursor[0] == SCANNER_VERSION:
                 candidate = json.loads(cursor[3])
                 append_only = known.get(key) == signature or stat.st_size > known.get(key, (0, 0))[0]
-                if append_only and stat.st_size >= candidate["offset"] and fingerprint(path, candidate["offset"]) == cursor[2]:
-                    saved = candidate
-            if saved and known.get(key) == signature and saved["offset"] == stat.st_size:
+                if stat.st_size >= candidate["offset"] and fingerprint(path, candidate["offset"]) == cursor[2]:
+                    if (cursor[1] == identity and append_only) or verified_replaced_prefix(connection, path, candidate, thread_models):
+                        saved = candidate
+            if saved and cursor[1] == identity and known.get(key) == signature and saved["offset"] == stat.st_size:
                 errors.extend(saved["issues"])
                 continue
             state, events, issues = scan_session(path, thread_models, saved, complete_lines=True)
@@ -417,6 +445,7 @@ def refresh_index(
                 ],
             )
         changed += 1
+        recovered += int(saved is not None and cursor is not None and cursor[1] != identity)
 
     # Source retention and permissions can change independently of usage. Never
     # delete confirmed historical totals merely because a rollout disappeared.
@@ -432,6 +461,7 @@ def refresh_index(
         "errors": errors[:5],
         "pendingFiles": pending,
         "missingFiles": missing_count,
+        "recoveredFiles": recovered,
         "scannedAt": utc_now(),
     }
 

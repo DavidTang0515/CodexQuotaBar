@@ -3,6 +3,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import codex_usage as usage
@@ -33,6 +34,67 @@ class ReliabilityTests(unittest.TestCase):
     def append(self, text):
         with self.path.open("a") as stream:
             stream.write(text)
+
+    def changed_identity(self):
+        original = pathlib.Path.stat
+        target = self.path
+        def stat(path, *args, **kwargs):
+            value = original(path, *args, **kwargs)
+            if path != target:
+                return value
+            return SimpleNamespace(st_dev=value.st_dev, st_ino=value.st_ino + 123,
+                st_size=value.st_size, st_mtime_ns=value.st_mtime_ns)
+        return patch.object(pathlib.Path, "stat", stat)
+
+    def test_replaced_inode_with_bad_history_resumes_verified_suffix(self):
+        bad = json.dumps({"type": "unknown_record", "payload": "x" * 2048}) + "\n"
+        self.path.write_text(event(10) + bad + event(20) + event(30))
+        with patch.object(usage, "MAX_LINE_BYTES", 512):
+            self.scan()
+            self.assertEqual(self.total(), 20)
+            self.append(event(40))
+            with self.changed_identity():
+                status = self.scan()
+                self.assertNotIn("replacement_incomplete", status["errors"])
+                self.assertEqual(self.total(), 30)
+                self.assertEqual(self.scan()["changedFiles"], 0)
+                self.assertEqual(self.total(), 30)
+
+    def test_identical_replacement_commits_new_identity_without_recounting(self):
+        self.path.write_text(event(100))
+        self.scan()
+        with self.changed_identity():
+            self.assertEqual(self.scan()["changedFiles"], 1)
+            self.assertEqual(self.scan()["changedFiles"], 0)
+        self.assertEqual(self.total(), 100)
+
+    def test_matching_edges_do_not_hide_changed_middle_usage(self):
+        pad = json.dumps({"type": "response_item", "payload": "x" * 9000}) + "\n"
+        bad = json.dumps({"type": "unknown_record", "payload": "x" * 2048}) + "\n"
+        self.path.write_text(pad + event(100) + event(200) + bad + event(300) + event(400) + pad)
+        with patch.object(usage, "MAX_LINE_BYTES", 512):
+            self.scan()
+            old_total = self.total()
+            cursor = self.db.execute("SELECT fingerprint,state FROM usage_cursors").fetchone()
+            state = json.loads(cursor[1])
+            self.path.write_text(self.path.read_text().replace('"input_tokens": 200', '"input_tokens": 201')
+                                 .replace('"total_tokens": 200', '"total_tokens": 201'))
+            self.assertEqual(usage.fingerprint(self.path, state["offset"]), cursor[0])
+            with self.changed_identity():
+                self.assertIn("replacement_incomplete", self.scan()["errors"])
+            self.assertEqual(self.total(), old_total)
+
+    def test_incomplete_tail_survives_identity_replacement(self):
+        self.path.write_text(event(10))
+        self.scan()
+        second = event(30)
+        self.append(second[:50])
+        self.scan()
+        with self.changed_identity():
+            self.assertEqual(self.scan()["pendingFiles"], 1)
+            self.append(second[50:])
+            self.scan(); self.scan()
+        self.assertEqual(self.total(), 30)
 
     def test_large_message_does_not_freeze_known_file(self):
         self.path.write_text(event(10))

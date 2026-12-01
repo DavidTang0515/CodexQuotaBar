@@ -42,7 +42,7 @@ struct RefreshBehaviorHarness {
             print("10min simulated: old=2 new=\(count) visible=\(visible); not a battery benchmark")
         }
         print("PASS timing policy: 60/15/10, single-flight, backoff, success reset, sleep")
-        guard CommandLine.arguments.contains("--integration") || CommandLine.arguments.contains("--tracking") || CommandLine.arguments.contains("--soak") else { return }
+        guard CommandLine.arguments.contains("--integration") || CommandLine.arguments.contains("--tracking") || CommandLine.arguments.contains("--soak") || CommandLine.arguments.contains("--wake") else { return }
         precondition(ProcessInfo.processInfo.environment["CODEX_QUOTA_BAR_SUPPORT_DIR"] != nil)
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
@@ -51,6 +51,7 @@ struct RefreshBehaviorHarness {
         let app = AppDelegate()
         if CommandLine.arguments.contains("--soak") { app.runResourceScenario(valid: valid, duration: 600, visible: CommandLine.arguments.contains("--visible")) }
         else if CommandLine.arguments.contains("--tracking") { app.verifyTrackingDelivery(valid: valid) }
+        else if CommandLine.arguments.contains("--wake") { app.verifyWakeRecovery(valid: valid) }
         else { app.verifyRefreshIntegration(valid: valid, failed: failed) }
     }
 }
